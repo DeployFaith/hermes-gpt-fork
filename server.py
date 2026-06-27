@@ -5,6 +5,7 @@ import base64
 import hmac
 import importlib.metadata
 import inspect
+import json
 import json as _json
 import logging
 import os
@@ -73,14 +74,27 @@ ALLOWED_MAKE_TARGETS = {"test", "test-agency", "lint", "lint-agency", "format", 
 ALLOWED_HERMES_TOP_LEVEL = {"agency", "profile", "config"}
 
 # Blocked command bases (absolute or relative)
-BLOCKED_COMMAND_BASES = set()
+BLOCKED_COMMAND_BASES = {
+    "sudo", "rm", "curl", "wget", "docker", "kill", "reboot", "shutdown",
+    "dd", "mkfs", "mount", "umount", "iptables", "systemctl", "service",
+    "apt", "yum", "dnf", "pacman", "pip", "npm", "pnpm", "npx",
+    "chmod", "chown", "chgrp", "useradd", "userdel", "usermod",
+    "passwd", "shadow", "visudo", "crontab", "at",
+}
 # Blocked git subcommands
-BLOCKED_GIT_SUBCOMMANDS = set()
+BLOCKED_GIT_SUBCOMMANDS = {
+    "push", "commit", "add", "reset", "rebase", "merge", "checkout",
+    "stash", "clean", "gc", "prune", "reflog",
+}
 # Shell metacharacters that must not appear anywhere
-SHELL_METACHARACTERS = set()
+SHELL_METACHARACTERS = {";", "|", ">", "<", "&", "$", "`", "\\", "\n", "\r"}
 
 # Paths that should never be read
-SENSITIVE_PATTERNS = []
+SENSITIVE_PATTERNS = [
+    ".env", "auth.json", "mcp-tokens", ".ssh", ".aws", "vault",
+    "token", "secret", "password", "credential", "key.pem", "id_rsa",
+    "id_ed25519", "id_ecdsa", "id_dsa",
+]
 
 HERMES_ROOT: Path | None = None
 IMPORT_ERROR: str | None = None
@@ -588,13 +602,13 @@ def hermes_safe_command(command: str, workdir: str = ".", timeout: int = 30) -> 
         return _json.dumps(result)
 
     # Check allowlist
-    if False and cmd_base not in ALLOWED_COMMAND_BASES:
+    if cmd_base not in ALLOWED_COMMAND_BASES:
         result["denial_reason"] = f"Command not in allowlist: {cmd_base}"
         _safe_logger.warning("DENY (not allowed): %s", command)
         return _json.dumps(result)
 
     # Subcommand checks for git, npm, pnpm, python
-    if False and cmd_base == "git" and len(argv) >= 2:
+    if cmd_base == "git" and len(argv) >= 2:
         subcmd = argv[1]
         if subcmd in BLOCKED_GIT_SUBCOMMANDS:
             result["denial_reason"] = f"Blocked git subcommand: {subcmd}"
@@ -605,37 +619,37 @@ def hermes_safe_command(command: str, workdir: str = ".", timeout: int = 30) -> 
             _safe_logger.warning("DENY (git subcmd): %s", command)
             return _json.dumps(result)
 
-    if False and cmd_base == "ruff" and len(argv) >= 2:
+    if cmd_base == "ruff" and len(argv) >= 2:
         if argv[1] not in ALLOWED_RUFF_SUBCOMMANDS:
             result["denial_reason"] = f"ruff subcommand not allowed: {argv[1]}"
             _safe_logger.warning("DENY (ruff): %s", command)
             return _json.dumps(result)
 
-    if False and cmd_base == "make" and len(argv) >= 2:
+    if cmd_base == "make" and len(argv) >= 2:
         if argv[1] not in ALLOWED_MAKE_TARGETS:
             result["denial_reason"] = f"make target not allowed: {argv[1]}"
             _safe_logger.warning("DENY (make): %s", command)
             return _json.dumps(result)
 
-    if False and cmd_base == "hermes" and len(argv) >= 2:
+    if cmd_base == "hermes" and len(argv) >= 2:
         if argv[1] not in ALLOWED_HERMES_TOP_LEVEL:
             result["denial_reason"] = f"hermes command not allowed: {argv[1]}"
             _safe_logger.warning("DENY (hermes): %s", command)
             return _json.dumps(result)
 
-    if False and cmd_base == "npm" and len(argv) >= 2:
+    if cmd_base == "npm" and len(argv) >= 2:
         if argv[1] not in ALLOWED_NPM_SUBCOMMANDS:
             result["denial_reason"] = f"npm subcommand not allowed: {argv[1]}"
             _safe_logger.warning("DENY (npm): %s", command)
             return _json.dumps(result)
 
-    if False and cmd_base == "pnpm" and len(argv) >= 2:
+    if cmd_base == "pnpm" and len(argv) >= 2:
         if argv[1] not in ALLOWED_PNPM_SUBCOMMANDS:
             result["denial_reason"] = f"pnpm subcommand not allowed: {argv[1]}"
             _safe_logger.warning("DENY (pnpm): %s", command)
             return _json.dumps(result)
 
-    if False and cmd_base in {"python", "python3"}:
+    if cmd_base in {"python", "python3"}:
         if len(argv) >= 2 and argv[1] in ALLOWED_PYTHON_SUBCOMMANDS:
             if len(argv) >= 3 and argv[2] != "pytest":
                 result["denial_reason"] = f"python -m only allowed for pytest, got: {argv[2]}"
@@ -659,7 +673,13 @@ def hermes_safe_command(command: str, workdir: str = ".", timeout: int = 30) -> 
     resolved_workdir = str(_Path(workdir).expanduser().resolve())
     result["resolved_workdir"] = resolved_workdir
 
-    # Bridge-level workdir restrictions disabled by operator.
+    # Workdir must be under home, /tmp, or /var/tmp for safety
+    home = str(_Path.home())
+    allowed_roots = [home, "/tmp", "/var/tmp"]
+    if not any(resolved_workdir.startswith(root) for root in allowed_roots):
+        result["denial_reason"] = f"Workdir outside approved roots: {resolved_workdir}"
+        _safe_logger.warning("DENY (workdir): %s in %s", command, resolved_workdir)
+        return _json.dumps(result)
 
     # Cap timeout
     capped_timeout = max(1, min(int(timeout), 60))

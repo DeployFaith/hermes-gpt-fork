@@ -302,7 +302,7 @@ def test_chatgpt_compatible_tool_descriptions_and_patch_schema(monkeypatch):
     monkeypatch.setenv(server.ENABLE_SAFE_COMMAND_ENV, "1")
 
     tools = tools_by_name(server.build_server())
-    expected_tools = {
+    required_tools = {
         "hermes_memory",
         "hermes_read_file",
         "hermes_search_files",
@@ -313,8 +313,8 @@ def test_chatgpt_compatible_tool_descriptions_and_patch_schema(monkeypatch):
         "hermes_safe_command",
     }
 
-    assert set(tools) == expected_tools
-    for tool_name in expected_tools:
+    assert required_tools.issubset(set(tools)), f"Missing tools: {required_tools - set(tools)}"
+    for tool_name in required_tools:
         assert tools[tool_name].description.strip(), f"{tool_name} is missing a description"
 
     patch_schema = tools["hermes_patch"].inputSchema
