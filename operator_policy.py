@@ -305,16 +305,33 @@ def normalize_hermes_data_root(path: str | os.PathLike[str] | None) -> Path | No
     """
     if path is None:
         return None
-    raw = Path(os.path.expanduser(str(path)))
+    raw_text = os.path.expanduser(str(path))
+    raw = Path(raw_text)
     try:
-        parts = [part.lower() for part in raw.parts]
+        # ``Path.parts`` only splits for the current platform.  Users can pass a
+        # Windows-style HERMES_HOME while tests run on POSIX, so inspect a
+        # separator-normalized string before checking suffixes.
+        normalized_text = raw_text.replace("\\", "/")
+        parts = [part.lower() for part in normalized_text.split("/") if part]
     except Exception:
         return raw
     if not parts:
         return raw
+    lowered = normalized_text.lower()
     if parts[-1] == "hermes-agent":
+        if "\\" in raw_text:
+            idx = lowered.rfind("/hermes-agent")
+            if idx >= 0:
+                return Path(raw_text[:idx])
         return raw.parent
     if len(parts) >= 2 and parts[-2] == "profiles":
+        marker = f"/profiles/{parts[-1]}"
+        if lowered.endswith(marker):
+            if "\\" in raw_text:
+                idx = lowered.rfind(marker)
+                if idx >= 0:
+                    return Path(raw_text[:idx])
+            return Path(normalized_text[: -len(marker)].replace("/", os.sep))
         return raw.parent.parent
     return raw
 

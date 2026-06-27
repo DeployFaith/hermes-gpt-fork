@@ -577,6 +577,15 @@ def hermes_workspace_run_test(
         if not command or not command.strip():
             raise ValueError("command is required.")
 
+        # Refuse obvious dangerous raw commands before shlex parsing. Some
+        # malformed Windows-style destructive commands (for example trailing
+        # backslashes) fail shlex parsing first on POSIX; they should still be
+        # reported as forbidden rather than as a parser quirk.
+        raw_lower = command.lower()
+        for needle in _DANGEROUS_PATTERNS:
+            if needle.lower() in raw_lower:
+                raise PermissionError(f"Command contains forbidden substring {needle!r}.")
+
         # Parse with shlex so we never invoke a shell.
         try:
             argv = _split_command_argv(command)
