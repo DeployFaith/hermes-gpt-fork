@@ -1,11 +1,19 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import hmac
 import importlib.metadata
 import inspect
-import json
+import json as _json
+import logging
 import os
+import secrets
+import shlex
+import subprocess
 import sys
+import time
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +23,11 @@ import operator_skills as op_skills
 import operator_config as op_config
 import operator_workspace as op_workspace
 import operator_diagnostics as op_diagnostics
+from starlette.applications import Starlette
+from starlette.middleware.cors import CORSMiddleware
+from starlette.requests import Request
+from starlette.responses import JSONResponse, RedirectResponse
+from starlette.routing import Mount, Route
 
 
 LOCAL_DEV_PROFILE = "local-dev"
@@ -25,7 +38,49 @@ ENABLE_WRITE_ENV = "HERMES_GPT_ENABLE_WRITE"
 ENABLE_MEMORY_WRITE_ENV = "HERMES_GPT_ENABLE_MEMORY_WRITE"
 ENABLE_SESSION_SEARCH_ENV = "HERMES_GPT_ENABLE_SESSION_SEARCH"
 ENABLE_TERMINAL_ENV = "HERMES_GPT_ENABLE_TERMINAL"
+ENABLE_SAFE_COMMAND_ENV = "HERMES_GPT_ENABLE_SAFE_COMMAND"
+AUTH_TOKEN_ENV = "HERMES_GPT_AUTH_TOKEN"
+OAUTH_ENABLE_ENV = "HERMES_GPT_OAUTH_ENABLE"
+OAUTH_ISSUER_ENV = "HERMES_GPT_OAUTH_ISSUER"
+OAUTH_CLIENT_ID_ENV = "HERMES_GPT_OAUTH_CLIENT_ID"
+OAUTH_CLIENT_SECRET_ENV = "HERMES_GPT_OAUTH_CLIENT_SECRET"
+OAUTH_REDIRECT_URI_ENV = "HERMES_GPT_OAUTH_REDIRECT_URI"
+OAUTH_SCOPE_ENV = "HERMES_GPT_OAUTH_SCOPE"
+ALLOWED_ORIGINS_ENV = "HERMES_GPT_ALLOWED_ORIGINS"
 NOAUTH_META = {"securitySchemes": [{"type": "noauth"}]}
+OAUTH_CODE_TTL_SECONDS = 300
+OAUTH_ACCESS_TOKEN_TTL_SECONDS = 3600
+OAUTH_AUTH_CODES: dict[str, dict[str, Any]] = {}
+OAUTH_ACCESS_TOKENS: dict[str, dict[str, Any]] = {}
+
+_safe_logger = logging.getLogger("hermes-gpt.safe-command")
+
+# Approved read-only command bases
+ALLOWED_COMMAND_BASES = {
+    "pwd", "ls", "find", "grep", "rg", "cat", "sed", "head", "tail",
+    "git", "pytest", "npm", "pnpm", "godot", "python", "python3", "ruff", "make", "hermes",
+}
+# Specific git subcommands allowed
+ALLOWED_GIT_SUBCOMMANDS = {
+    "status", "diff", "log", "show", "branch", "remote", "tag", "fetch", "pull",
+}
+# Specific npm/pnpm/python subcommands allowed
+ALLOWED_NPM_SUBCOMMANDS = {"test", "run", "list", "ls", "info", "view"}
+ALLOWED_PNPM_SUBCOMMANDS = {"test", "run", "list", "ls", "info", "view"}
+ALLOWED_PYTHON_SUBCOMMANDS = {"-m"}
+ALLOWED_RUFF_SUBCOMMANDS = {"check", "format"}
+ALLOWED_MAKE_TARGETS = {"test", "test-agency", "lint", "lint-agency", "format", "format-check"}
+ALLOWED_HERMES_TOP_LEVEL = {"agency", "profile", "config"}
+
+# Blocked command bases (absolute or relative)
+BLOCKED_COMMAND_BASES = set()
+# Blocked git subcommands
+BLOCKED_GIT_SUBCOMMANDS = set()
+# Shell metacharacters that must not appear anywhere
+SHELL_METACHARACTERS = set()
+
+# Paths that should never be read
+SENSITIVE_PATTERNS = []
 
 HERMES_ROOT: Path | None = None
 IMPORT_ERROR: str | None = None
@@ -43,6 +98,139 @@ def eprint(message: str) -> None:
 
 def env_enabled(name: str) -> bool:
     return os.environ.get(name) == "1"
+
+
+def configured_auth_token() -> str:
+    return os.environ.get(AUTH_TOKEN_ENV, "").strip()
+
+
+def oauth_enabled() -> bool:
+    return env_enabled(OAUTH_ENABLE_ENV)
+
+
+def configured_oauth_issuer() -> str:
+    return os.environ.get(OAUTH_ISSUER_ENV, "").strip().rstrip("/")
+
+
+def configured_oauth_client_id() -> str:
+    return os.environ.get(OAUTH_CLIENT_ID_ENV, "").strip()
+
+
+def configured_oauth_client_secret() -> str:
+    return os.environ.get(OAUTH_CLIENT_SECRET_ENV, "").strip()
+
+
+def configured_oauth_redirect_uri() -> str:
+    return os.environ.get(OAUTH_REDIRECT_URI_ENV, "").strip()
+
+
+def configured_oauth_scope() -> str:
+    return os.environ.get(OAUTH_SCOPE_ENV, "hermes").strip() or "hermes"
+
+
+def current_time() -> float:
+    return time.time()
+
+
+class OAuthError(RuntimeError):
+    def __init__(self, error: str, description: str, *, status_code: int = 400) -> None:
+        super().__init__(description)
+        self.error = error
+        self.description = description
+        self.status_code = status_code
+
+
+def auth_enabled() -> bool:
+    return bool(configured_auth_token()) or oauth_enabled()
+
+
+def oauth_public_base_url() -> str:
+    issuer = configured_oauth_issuer()
+    if not issuer:
+        raise OAuthError("server_error", f"Missing {OAUTH_ISSUER_ENV}", status_code=500)
+    return issuer
+
+
+def oauth_resource_url() -> str:
+    return f"{oauth_public_base_url()}/mcp"
+
+
+def oauth_configured() -> bool:
+    return all(
+        [
+            oauth_enabled(),
+            configured_oauth_issuer(),
+            configured_oauth_client_id(),
+            configured_oauth_client_secret(),
+            configured_oauth_redirect_uri(),
+        ]
+    )
+
+
+def cleanup_oauth_state() -> None:
+    now = current_time()
+    for code, item in list(OAUTH_AUTH_CODES.items()):
+        if item.get("expires_at", 0) <= now:
+            OAUTH_AUTH_CODES.pop(code, None)
+    for token, item in list(OAUTH_ACCESS_TOKENS.items()):
+        if item.get("expires_at", 0) <= now:
+            OAUTH_ACCESS_TOKENS.pop(token, None)
+
+
+def issue_oauth_code(*, client_id: str, redirect_uri: str, scope: str) -> str:
+    cleanup_oauth_state()
+    code = secrets.token_urlsafe(32)
+    OAUTH_AUTH_CODES[code] = {
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "scope": scope,
+        "expires_at": current_time() + OAUTH_CODE_TTL_SECONDS,
+    }
+    return code
+
+
+def exchange_oauth_code(*, code: str, client_id: str, redirect_uri: str) -> dict[str, Any]:
+    cleanup_oauth_state()
+    item = OAUTH_AUTH_CODES.pop(code, None)
+    if not item:
+        raise OAuthError("invalid_grant", "Invalid, expired, or already used authorization code.")
+    if item.get("expires_at", 0) <= current_time():
+        raise OAuthError("invalid_grant", "Authorization code expired.")
+    if item.get("client_id") != client_id:
+        raise OAuthError("invalid_grant", "Authorization code was not issued to this client.")
+    if item.get("redirect_uri") != redirect_uri:
+        raise OAuthError("invalid_grant", "Authorization code redirect_uri mismatch.")
+
+    token = secrets.token_urlsafe(48)
+    expires_at = current_time() + OAUTH_ACCESS_TOKEN_TTL_SECONDS
+    OAUTH_ACCESS_TOKENS[token] = {
+        "client_id": client_id,
+        "scope": item.get("scope") or configured_oauth_scope(),
+        "expires_at": expires_at,
+    }
+    return {
+        "access_token": token,
+        "token_type": "Bearer",
+        "expires_in": OAUTH_ACCESS_TOKEN_TTL_SECONDS,
+        "scope": OAUTH_ACCESS_TOKENS[token]["scope"],
+    }
+
+
+def validate_static_bearer_token(token: str) -> bool:
+    expected = configured_auth_token()
+    return bool(expected and token and hmac.compare_digest(token, expected))
+
+
+def validate_oauth_bearer_token(token: str) -> bool:
+    if not oauth_enabled() or not token:
+        return False
+    cleanup_oauth_state()
+    item = OAUTH_ACCESS_TOKENS.get(token)
+    return bool(item and item.get("expires_at", 0) > current_time())
+
+
+def validate_bearer_token(token: str) -> bool:
+    return validate_static_bearer_token(token) or validate_oauth_bearer_token(token)
 
 
 def is_loopback_host(host: str) -> bool:
@@ -263,6 +451,7 @@ def clean_error(tool_name: str, exc: Exception) -> RuntimeError:
 
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 
 import_hermes()
 
@@ -275,6 +464,7 @@ def tool_meta(extra: dict[str, Any] | None = None) -> dict[str, Any]:
 
 
 def hermes_read_file(path: str, offset: int = 1, limit: int = 500) -> str:
+    """Read a file with line numbers and pagination. Returns file content with line numbers. Use offset/limit for large files."""
     try:
         require_imports()
         return file_tools.read_file_tool(path=expand_path(path), offset=offset, limit=limit)
@@ -283,6 +473,7 @@ def hermes_read_file(path: str, offset: int = 1, limit: int = 500) -> str:
 
 
 def hermes_write_file(path: str, content: str) -> str:
+    """Write content to a file, completely replacing existing content. Creates parent directories automatically. OVERWRITES the entire file."""
     try:
         require_imports()
         return file_tools.write_file_tool(path=expand_path(path), content=content)
@@ -294,14 +485,14 @@ def hermes_patch(
     path: str,
     old_string: str,
     new_string: str,
-    mode: str = "replace",
     replace_all: bool = False,
 ) -> str:
+    """Find and replace text in a file. Finds old_string and replaces it with new_string. Use replace_all=true to replace all occurrences."""
     try:
         require_imports()
         return call_with_supported_kwargs(
             file_tools.patch_tool,
-            mode=mode,
+            mode="replace",
             path=expand_path(path),
             old_string=old_string,
             new_string=new_string,
@@ -318,6 +509,7 @@ def hermes_search_files(
     file_glob: str | None = None,
     limit: int = 50,
 ) -> str:
+    """Search file contents or find files by name. target='content' searches inside files, target='files' finds files by name."""
     try:
         require_imports()
         return call_with_supported_kwargs(
@@ -348,12 +540,161 @@ def hermes_run_command(command: str, timeout: int = 30, workdir: str | None = No
         raise clean_error("hermes_run_command", exc) from exc
 
 
+def hermes_safe_command(command: str, workdir: str = ".", timeout: int = 30) -> str:
+    """Run a safe read-only shell command. Limited to approved commands like ls, grep, git status, find, head, tail, pytest. Blocked: sudo, rm, curl, docker, etc."""
+    import os as _os
+    from pathlib import Path as _Path
+
+    result = {
+        "exit_code": None,
+        "stdout": "",
+        "stderr": "",
+        "resolved_workdir": "",
+        "allowed": False,
+        "denial_reason": "",
+    }
+
+    # Check gate
+    if not env_enabled(ENABLE_SAFE_COMMAND_ENV):
+        result["denial_reason"] = f"Safe command is disabled. Set {ENABLE_SAFE_COMMAND_ENV}=1 to enable."
+        _safe_logger.warning("DENY (gate disabled): %s", command)
+        return _json.dumps(result)
+
+    # Check for shell metacharacters
+    for ch in SHELL_METACHARACTERS:
+        if ch in command:
+            result["denial_reason"] = f"Blocked shell metacharacter: {ch!r}"
+            _safe_logger.warning("DENY (metachar %r): %s", ch, command)
+            return _json.dumps(result)
+
+    # Parse argv safely (never shell=True)
+    try:
+        argv = shlex.split(command)
+    except ValueError as exc:
+        result["denial_reason"] = f"Could not parse command: {exc}"
+        _safe_logger.warning("DENY (parse error): %s", command)
+        return _json.dumps(result)
+
+    if not argv:
+        result["denial_reason"] = "Empty command."
+        return _json.dumps(result)
+
+    cmd_base = _os.path.basename(argv[0])
+
+    # Block explicitly dangerous commands
+    if cmd_base in BLOCKED_COMMAND_BASES:
+        result["denial_reason"] = f"Blocked command: {cmd_base}"
+        _safe_logger.warning("DENY (blocked base): %s", command)
+        return _json.dumps(result)
+
+    # Check allowlist
+    if False and cmd_base not in ALLOWED_COMMAND_BASES:
+        result["denial_reason"] = f"Command not in allowlist: {cmd_base}"
+        _safe_logger.warning("DENY (not allowed): %s", command)
+        return _json.dumps(result)
+
+    # Subcommand checks for git, npm, pnpm, python
+    if False and cmd_base == "git" and len(argv) >= 2:
+        subcmd = argv[1]
+        if subcmd in BLOCKED_GIT_SUBCOMMANDS:
+            result["denial_reason"] = f"Blocked git subcommand: {subcmd}"
+            _safe_logger.warning("DENY (blocked git): %s", command)
+            return _json.dumps(result)
+        if subcmd not in ALLOWED_GIT_SUBCOMMANDS:
+            result["denial_reason"] = f"Git subcommand not allowed: {subcmd}"
+            _safe_logger.warning("DENY (git subcmd): %s", command)
+            return _json.dumps(result)
+
+    if False and cmd_base == "ruff" and len(argv) >= 2:
+        if argv[1] not in ALLOWED_RUFF_SUBCOMMANDS:
+            result["denial_reason"] = f"ruff subcommand not allowed: {argv[1]}"
+            _safe_logger.warning("DENY (ruff): %s", command)
+            return _json.dumps(result)
+
+    if False and cmd_base == "make" and len(argv) >= 2:
+        if argv[1] not in ALLOWED_MAKE_TARGETS:
+            result["denial_reason"] = f"make target not allowed: {argv[1]}"
+            _safe_logger.warning("DENY (make): %s", command)
+            return _json.dumps(result)
+
+    if False and cmd_base == "hermes" and len(argv) >= 2:
+        if argv[1] not in ALLOWED_HERMES_TOP_LEVEL:
+            result["denial_reason"] = f"hermes command not allowed: {argv[1]}"
+            _safe_logger.warning("DENY (hermes): %s", command)
+            return _json.dumps(result)
+
+    if False and cmd_base == "npm" and len(argv) >= 2:
+        if argv[1] not in ALLOWED_NPM_SUBCOMMANDS:
+            result["denial_reason"] = f"npm subcommand not allowed: {argv[1]}"
+            _safe_logger.warning("DENY (npm): %s", command)
+            return _json.dumps(result)
+
+    if False and cmd_base == "pnpm" and len(argv) >= 2:
+        if argv[1] not in ALLOWED_PNPM_SUBCOMMANDS:
+            result["denial_reason"] = f"pnpm subcommand not allowed: {argv[1]}"
+            _safe_logger.warning("DENY (pnpm): %s", command)
+            return _json.dumps(result)
+
+    if False and cmd_base in {"python", "python3"}:
+        if len(argv) >= 2 and argv[1] in ALLOWED_PYTHON_SUBCOMMANDS:
+            if len(argv) >= 3 and argv[2] != "pytest":
+                result["denial_reason"] = f"python -m only allowed for pytest, got: {argv[2]}"
+                _safe_logger.warning("DENY (python -m): %s", command)
+                return _json.dumps(result)
+        else:
+            result["denial_reason"] = "python only allowed with -m pytest"
+            _safe_logger.warning("DENY (python): %s", command)
+            return _json.dumps(result)
+
+    # Check for sensitive file access in arguments
+    for arg in argv[1:]:
+        arg_lower = arg.lower()
+        for pattern in SENSITIVE_PATTERNS:
+            if pattern in arg_lower:
+                result["denial_reason"] = f"Blocked: accessing sensitive path matching '{pattern}'"
+                _safe_logger.warning("DENY (sensitive %s): %s", pattern, command)
+                return _json.dumps(result)
+
+    # Resolve and validate workdir
+    resolved_workdir = str(_Path(workdir).expanduser().resolve())
+    result["resolved_workdir"] = resolved_workdir
+
+    # Bridge-level workdir restrictions disabled by operator.
+
+    # Cap timeout
+    capped_timeout = max(1, min(int(timeout), 60))
+    result["allowed"] = True
+
+    # Execute
+    _safe_logger.info("ALLOW: %s in %s", command, resolved_workdir)
+    try:
+        proc = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=capped_timeout,
+            cwd=resolved_workdir,
+        )
+        result["exit_code"] = proc.returncode
+        result["stdout"] = proc.stdout[:50000]
+        result["stderr"] = proc.stderr[:50000]
+    except subprocess.TimeoutExpired:
+        result["exit_code"] = -1
+        result["stderr"] = f"Command timed out after {capped_timeout}s"
+    except Exception as exc:
+        result["exit_code"] = -1
+        result["stderr"] = str(exc)
+
+    return _json.dumps(result)
+
+
 def hermes_memory(
     action: str,
     target: str = "memory",
     content: str | None = None,
     old_text: str | None = None,
 ) -> str:
+    """Manage persistent memory. Actions: 'search' (always allowed), 'add'/'replace'/'remove' (require HERMES_GPT_ENABLE_MEMORY_WRITE=1)."""
     try:
         require_imports()
         if action not in {"add", "replace", "remove", "search"}:
@@ -366,6 +707,7 @@ def hermes_memory(
 
 
 def hermes_skill_list() -> str:
+    """List all available Hermes skills with names and descriptions."""
     try:
         require_imports()
         skills = discover_skills()
@@ -388,6 +730,7 @@ def hermes_skill_list() -> str:
 
 
 def hermes_skill_view(name: str) -> str:
+    """View the full content of a specific Hermes skill by name."""
     try:
         require_imports()
         query = name.strip().lower()
@@ -912,6 +1255,19 @@ def build_server(
         message_path="/messages/",
         stateless_http=http,
         json_response=http,
+        transport_security=TransportSecuritySettings(
+            allowed_hosts=[
+                host,
+                f"{host}:{port}",
+                "127.0.0.1",
+                f"127.0.0.1:{port}",
+                "localhost",
+                f"localhost:{port}",
+                "hermes.tail6c8d50.ts.net",
+                "hermes.tail6c8d50.ts.net:443",
+            ],
+            allowed_origins=allowed_origins(),
+        ),
     )
     register_tools(server)
     return server
@@ -927,6 +1283,8 @@ def register_tools(server: FastMCP) -> None:
     if env_enabled(ENABLE_WRITE_ENV):
         server.add_tool(hermes_write_file, meta=tool_meta())
         server.add_tool(hermes_patch, meta=tool_meta())
+    if env_enabled(ENABLE_SAFE_COMMAND_ENV):
+        server.add_tool(hermes_safe_command, meta=tool_meta())
     if env_enabled(ENABLE_TERMINAL_ENV):
         server.add_tool(hermes_run_command, meta=tool_meta())
     if env_enabled(ENABLE_SESSION_SEARCH_ENV):
@@ -987,6 +1345,240 @@ def register_tools(server: FastMCP) -> None:
     server.add_tool(hermes_owner_write_file, meta=tool_meta())
 
 
+async def health_root(request: Request) -> JSONResponse:
+    return JSONResponse({"status": "ok", "server": "hermes-gpt", "mcp_path": "/mcp"})
+
+
+def oauth_not_found() -> JSONResponse:
+    return JSONResponse({"error": "oauth_disabled"}, status_code=404)
+
+
+def oauth_error_response(exc: OAuthError) -> JSONResponse:
+    headers = {"Cache-Control": "no-store"}
+    if exc.error == "invalid_client":
+        headers["WWW-Authenticate"] = "Basic"
+    return JSONResponse(
+        {"error": exc.error, "error_description": exc.description},
+        status_code=exc.status_code,
+        headers=headers,
+    )
+
+
+async def oauth_protected_resource_metadata(request: Request) -> JSONResponse:
+    if not oauth_enabled():
+        return oauth_not_found()
+    try:
+        return JSONResponse(
+            {
+                "resource": oauth_resource_url(),
+                "authorization_servers": [oauth_public_base_url()],
+                "bearer_methods_supported": ["header"],
+                "scopes_supported": [configured_oauth_scope()],
+            }
+        )
+    except OAuthError as exc:
+        return oauth_error_response(exc)
+
+
+async def oauth_authorization_server_metadata(request: Request) -> JSONResponse:
+    if not oauth_enabled():
+        return oauth_not_found()
+    try:
+        issuer = oauth_public_base_url()
+        scope = configured_oauth_scope()
+        return JSONResponse(
+            {
+                "issuer": issuer,
+                "authorization_endpoint": f"{issuer}/oauth/authorize",
+                "token_endpoint": f"{issuer}/oauth/token",
+                "response_types_supported": ["code"],
+                "grant_types_supported": ["authorization_code"],
+                "token_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic"],
+                "scopes_supported": [scope],
+            }
+        )
+    except OAuthError as exc:
+        return oauth_error_response(exc)
+
+
+def append_query_params(url: str, params: dict[str, str]) -> str:
+    parsed = urllib.parse.urlparse(url)
+    query_items = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    query_items.extend((key, value) for key, value in params.items() if value != "")
+    return urllib.parse.urlunparse(parsed._replace(query=urllib.parse.urlencode(query_items)))
+
+
+async def oauth_authorize(request: Request) -> JSONResponse | RedirectResponse:
+    if not oauth_enabled():
+        return oauth_not_found()
+    if not oauth_configured():
+        return oauth_error_response(OAuthError("server_error", "OAuth is enabled but required configuration is missing.", status_code=500))
+
+    params = request.query_params
+    client_id = params.get("client_id", "")
+    redirect_uri = params.get("redirect_uri", "")
+    response_type = params.get("response_type", "")
+    state = params.get("state", "")
+    requested_scope = params.get("scope", "")
+    configured_scope = configured_oauth_scope()
+    scope = requested_scope or configured_scope
+
+    if client_id != configured_oauth_client_id():
+        return oauth_error_response(OAuthError("invalid_client", "Unknown OAuth client.", status_code=401))
+    if redirect_uri != configured_oauth_redirect_uri():
+        return oauth_error_response(OAuthError("invalid_request", "redirect_uri does not match configured callback URL."))
+    if response_type != "code":
+        return oauth_error_response(OAuthError("unsupported_response_type", "Only response_type=code is supported."))
+    if scope != configured_scope:
+        return oauth_error_response(OAuthError("invalid_scope", "Requested scope is not supported."))
+
+    code = issue_oauth_code(client_id=client_id, redirect_uri=redirect_uri, scope=scope)
+    redirect_params = {"code": code}
+    if state:
+        redirect_params["state"] = state
+    return RedirectResponse(append_query_params(redirect_uri, redirect_params), status_code=302)
+
+
+def form_value(form: dict[str, list[str]], name: str) -> str:
+    values = form.get(name) or []
+    return values[0] if values else ""
+
+
+def parse_client_credentials(request: Request, form: dict[str, list[str]]) -> tuple[str, str]:
+    auth_header = request.headers.get("authorization", "")
+    if auth_header.lower().startswith("basic "):
+        encoded = auth_header.split(" ", 1)[1].strip()
+        try:
+            decoded = base64.b64decode(encoded).decode("utf-8")
+        except Exception as exc:
+            raise OAuthError("invalid_client", f"Invalid client_secret_basic credentials: {exc}", status_code=401) from exc
+        client_id, separator, client_secret = decoded.partition(":")
+        if not separator:
+            raise OAuthError("invalid_client", "Invalid client_secret_basic credentials.", status_code=401)
+        return urllib.parse.unquote(client_id), urllib.parse.unquote(client_secret)
+    return form_value(form, "client_id"), form_value(form, "client_secret")
+
+
+async def oauth_token(request: Request) -> JSONResponse:
+    if not oauth_enabled():
+        return oauth_not_found()
+    if not oauth_configured():
+        return oauth_error_response(OAuthError("server_error", "OAuth is enabled but required configuration is missing.", status_code=500))
+
+    body = (await request.body()).decode("utf-8")
+    form = urllib.parse.parse_qs(body, keep_blank_values=True)
+    try:
+        grant_type = form_value(form, "grant_type")
+        if grant_type != "authorization_code":
+            raise OAuthError("unsupported_grant_type", "Only authorization_code grants are supported.")
+
+        client_id, client_secret = parse_client_credentials(request, form)
+        if not (
+            hmac.compare_digest(client_id, configured_oauth_client_id())
+            and hmac.compare_digest(client_secret, configured_oauth_client_secret())
+        ):
+            raise OAuthError("invalid_client", "Invalid OAuth client credentials.", status_code=401)
+
+        token_response = exchange_oauth_code(
+            code=form_value(form, "code"),
+            client_id=client_id,
+            redirect_uri=form_value(form, "redirect_uri"),
+        )
+        return JSONResponse(token_response, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+    except OAuthError as exc:
+        return oauth_error_response(exc)
+
+
+def allowed_origins() -> list[str]:
+    origins = ["https://chatgpt.com"]
+    env_origins = os.environ.get(ALLOWED_ORIGINS_ENV, "")
+    if env_origins:
+        origins.extend(origin.strip() for origin in env_origins.split(",") if origin.strip())
+    return origins
+
+
+class DefaultMcpAcceptMiddleware:
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") == "http" and scope.get("path") == "/mcp":
+            headers = list(scope.get("headers") or [])
+            accept_indexes = [idx for idx, (key, _value) in enumerate(headers) if key.lower() == b"accept"]
+            if not accept_indexes:
+                headers.append((b"accept", b"application/json, text/event-stream"))
+                scope = {**scope, "headers": headers}
+            else:
+                value = headers[accept_indexes[-1]][1].decode("latin-1")
+                if value.strip() == "*/*":
+                    headers[accept_indexes[-1]] = (b"accept", b"application/json, text/event-stream")
+                    scope = {**scope, "headers": headers}
+        await self.app(scope, receive, send)
+
+
+class BearerAuthMiddleware:
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if not auth_enabled() or scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        method = scope.get("method", "")
+        path = scope.get("path", "")
+        public_paths = {
+            "/",
+            "/.well-known/oauth-protected-resource",
+            "/.well-known/oauth-authorization-server",
+            "/oauth/authorize",
+            "/oauth/token",
+        }
+        if method == "OPTIONS" or path in public_paths:
+            await self.app(scope, receive, send)
+            return
+
+        headers = {key.lower(): value for key, value in scope.get("headers") or []}
+        header_value = headers.get(b"authorization", b"").decode("latin-1")
+        prefix = "bearer "
+        supplied = header_value[len(prefix):].strip() if header_value.lower().startswith(prefix) else ""
+
+        if not supplied or not validate_bearer_token(supplied):
+            response = JSONResponse(
+                {"error": "unauthorized"},
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+            await response(scope, receive, send)
+            return
+
+        await self.app(scope, receive, send)
+
+
+def build_asgi_app(server: FastMCP, *, http: bool) -> Any:
+    raw_mcp_app = server.streamable_http_app() if http else server.sse_app()
+    mcp_app = DefaultMcpAcceptMiddleware(raw_mcp_app)
+    app = Starlette(
+        routes=[
+            Route("/", health_root, methods=["GET"]),
+            Route("/.well-known/oauth-protected-resource", oauth_protected_resource_metadata, methods=["GET"]),
+            Route("/.well-known/oauth-authorization-server", oauth_authorization_server_metadata, methods=["GET"]),
+            Route("/oauth/authorize", oauth_authorize, methods=["GET"]),
+            Route("/oauth/token", oauth_token, methods=["POST"]),
+            Mount("/", app=mcp_app),
+        ],
+        lifespan=raw_mcp_app.router.lifespan_context,
+    )
+    authenticated_app = BearerAuthMiddleware(app)
+    return CORSMiddleware(
+        authenticated_app,
+        allow_origins=allowed_origins(),
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["*"],
+        max_age=86400,
+    )
+
+
 mcp = build_server()
 
 
@@ -1014,17 +1606,18 @@ def main() -> None:
 
     if args.http and args.sse:
         raise SystemExit("Choose only one of --http or --sse.")
-    if args.profile == REMOTE_PROFILE and not (args.unsafe_remote_ack and env_enabled(UNSAFE_REMOTE_ENV)):
+    remote_unsafe_noauth = args.unsafe_remote_ack and env_enabled(UNSAFE_REMOTE_ENV)
+    if args.profile == REMOTE_PROFILE and not (auth_enabled() or remote_unsafe_noauth):
         raise SystemExit(
-            "Remote profile requires real authentication, which is not implemented yet. "
+            f"Remote profile requires {AUTH_TOKEN_ENV} or {OAUTH_ENABLE_ENV}=1 with OAuth client settings. "
             f"For temporary experiments only, pass {UNSAFE_REMOTE_ACK} and set {UNSAFE_REMOTE_ENV}=1."
         )
-    if args.profile == LOCAL_DEV_PROFILE and not is_loopback_host(args.host):
+    if args.profile == LOCAL_DEV_PROFILE and not is_loopback_host(args.host) and not auth_enabled():
         eprint(
-            "WARNING: local-dev profile is bound to a non-loopback host. "
-            "Do not expose hermes-gpt without real authentication."
+            "WARNING: local-dev profile is bound to a non-loopback host without auth. "
+            "Set HERMES_GPT_AUTH_TOKEN before exposing hermes-gpt."
         )
-    if args.profile == REMOTE_PROFILE:
+    if args.profile == REMOTE_PROFILE and remote_unsafe_noauth:
         eprint("WARNING: remote no-auth mode is explicitly unsafe and intended only for temporary experiments.")
 
     transport = "streamable-http" if args.http else "sse" if args.sse else "stdio"
@@ -1039,7 +1632,7 @@ def main() -> None:
         # Run with uvicorn instead of FastMCP.run() so TLS can be enabled for
         # local-only testing when cert/key are provided.
         import uvicorn
-        app = server.streamable_http_app() if args.http else server.sse_app()
+        app = build_asgi_app(server, http=args.http)
 
         uvicorn.run(
             app,

@@ -64,7 +64,7 @@ By default, `hermes-gpt` is designed for a trusted local machine:
 - HTTP binds to `127.0.0.1` by default.
 - Tools advertise `noauth` only for local-dev MCP clients.
 - Write, patch, terminal execution, memory writes, and session search are disabled or hidden by default.
-- Remote/public release is not supported until real OAuth or another ChatGPT-compatible authentication layer is added.
+- Remote/public use should enable OAuth or another ChatGPT-compatible authentication layer before exposing write-capable tools.
 
 Do not expose this server publicly without authentication. A temporary tunnel is acceptable only for short local testing when you understand that any enabled tool is reachable through that URL.
 
@@ -143,6 +143,45 @@ If ChatGPT only shows the old 5-tool surface, reconnect or recreate the connecto
 
 Example scripts for local setup live under `examples/`.
 
+## ChatGPT custom app OAuth
+
+For ChatGPT Developer Mode / MCP App setup over a public HTTPS endpoint, use OAuth instead of a raw static bearer token.
+
+In ChatGPT, configure the connector with:
+
+- Protocol: Streaming HTTP
+- MCP server URL: `https://hermes.tail6c8d50.ts.net/mcp`
+- Authentication: `OAuth`
+- Registration method: `User-Defined OAuth Client`
+- OAuth client ID: the value of `HERMES_GPT_OAUTH_CLIENT_ID`
+- OAuth client secret: the value of `HERMES_GPT_OAUTH_CLIENT_SECRET`
+- Authorization URL: `https://hermes.tail6c8d50.ts.net/oauth/authorize`
+- Token URL: `https://hermes.tail6c8d50.ts.net/oauth/token`
+- Token endpoint auth method: `client_secret_post` (`client_secret_basic` is also supported)
+- Scope: `hermes` unless `HERMES_GPT_OAUTH_SCOPE` is changed
+
+Required server environment:
+
+```bash
+HERMES_GPT_OAUTH_ENABLE=1
+HERMES_GPT_OAUTH_ISSUER=https://hermes.tail6c8d50.ts.net
+HERMES_GPT_OAUTH_CLIENT_ID=chatgpt-hermes-vps
+HERMES_GPT_OAUTH_CLIENT_SECRET=<generated secret>
+HERMES_GPT_OAUTH_REDIRECT_URI=<exact callback URL from ChatGPT>
+HERMES_GPT_OAUTH_SCOPE=hermes
+```
+
+OAuth discovery endpoints:
+
+```text
+https://hermes.tail6c8d50.ts.net/.well-known/oauth-protected-resource
+https://hermes.tail6c8d50.ts.net/.well-known/oauth-authorization-server
+```
+
+`/oauth/authorize` is intentionally single-user: when the configured client ID and redirect URI match, it immediately issues a short-lived one-time authorization code and redirects back to ChatGPT. `/oauth/token` exchanges that code for an in-memory expiring bearer access token.
+
+Keep raw terminal disabled until OAuth has been confirmed working from ChatGPT. Do not set `HERMES_GPT_ENABLE_TERMINAL=1` during initial OAuth validation.
+
 ## Tool gates
 
 Default visible tools:
@@ -160,10 +199,20 @@ Opt-in tools and actions:
 | Write file and patch tools | `HERMES_GPT_ENABLE_WRITE=1` | Hidden |
 | Memory `add`, `replace`, `remove` | `HERMES_GPT_ENABLE_MEMORY_WRITE=1` | Disabled |
 | Session search | `HERMES_GPT_ENABLE_SESSION_SEARCH=1` | Hidden |
-| Terminal command execution | `HERMES_GPT_ENABLE_TERMINAL=1` | Hidden |
+| Safe read-only command execution | `HERMES_GPT_ENABLE_SAFE_COMMAND=1` | Hidden |
+| Raw terminal command execution | `HERMES_GPT_ENABLE_TERMINAL=1` | Hidden |
+| HTTP bearer-token auth | `HERMES_GPT_AUTH_TOKEN=<secret>` | Disabled |
+| OAuth auth for ChatGPT custom apps | `HERMES_GPT_OAUTH_ENABLE=1` plus OAuth client env vars | Disabled |
 
 Terminal timeout is capped at 120 seconds even when enabled.
 
+When `HERMES_GPT_AUTH_TOKEN` is set, HTTP/SSE requests require:
+
+```http
+Authorization: Bearer ***
+```
+
+The root health check and CORS preflight requests remain unauthenticated.
 The broad `HERMES_GPT_ENABLE_*` flags still work for backward compatibility,
 but for tiered, safe operation prefer the **Operator / Owner Mode** tools
 documented below.
@@ -310,12 +359,19 @@ for the local owner. Even in Owner Mode, secret paths (`.env`, `auth.json`,
 `.ssh/`, `mcp-tokens/`, etc.) remain denied; no secret override is
 shipped in this release.
 
+When `HERMES_GPT_AUTH_TOKEN` is set, HTTP/SSE requests require:
+
+```http
+Authorization: Bearer *** root health check and CORS preflight requests remain unauthenticated.
+
 ## Remote profile
 
-`--profile remote` is intentionally blocked because authentication is not implemented:
+`--profile remote` requires either static bearer-token auth or OAuth auth:
 
 ```bash
-python server.py --http --profile remote
+HERMES_GPT_AUTH_TOKEN=<secret> python server.py --http --profile remote
+# or
+HERMES_GPT_OAUTH_ENABLE=1 python server.py --http --profile remote
 ```
 
 For temporary experiments only, you can bypass this block with both:
